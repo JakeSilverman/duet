@@ -132,6 +132,25 @@ Several other analyses are available using the `-cra-X` family of flags (see `./
 * `-lirr`: Zachary Kincaid, Nicolas Koh, Shaowei Zhu: *When Less is More: Consequence-finding in a Weak Theory of Arithmetic*.  POPL 2023.
 * `-lirr-sp`, `-lirr-usp`, and `-lirr-sp-quad`: John Cyphert and Zachary Kincaid: [Solvable Polynomial Ideals: The Ideal Reflection for Program Analysis](https://www.cs.princeton.edu/~zkincaid/pub/popl24.pdf).  POPL 2024.
 
+### Reproducing the 2019 VAS and VASS results
+
+From the configured repository root, build the release executable and save its path.
+
+```sh
+dune build --profile release duet/duet.exe
+duet_bin="$PWD/_build/default/duet/duet.exe"
+```
+
+Run from the benchmark directory so Duet uses its local headers. This example checks HOLA's `34.c` with VASS on Linux.
+
+```sh
+cd /path/to/HOLA
+DIAG_FORWARD=old DIAG_LINK=stable DUET_MOD_EQ=sound DUET_VASS_CLOSURE=typed \
+  timeout -k 2 300 "$duet_bin" -cra -cra-vass 34.c
+```
+
+Use `-cra-vas` in place of `-cra-vass` for the control-free configuration. On the 165 programs from C4B, HOLA and SV-COMP 2019, VAS reproduces the 121 archived proofs and VASS reproduces all 148. The `typed` option closes projected rational regions before merging VASS control states and treats integer coordinates as discrete.
+
 ### Algebraic termination analysis
 
 The `-termination` flag implements algebraic termination analysis, as described in

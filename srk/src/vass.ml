@@ -329,6 +329,72 @@ let get_largest_polyhedrons srk control_states =
 
 (*Compute control states using projection to pre transition states.
  * Also compute sink*)
+(* Close each projected pre-state cube after the complete DNF has been
+   enumerated. The original cubes still block models during enumeration. *)
+let closure_policy = match Sys.getenv_opt "DUET_VASS_CLOSURE" with
+  | None | Some "original" -> `Original
+  | Some "typed" -> `Typed
+  | Some "polyhedral" -> `Polyhedral
+  | Some s -> invalid_arg ("unknown VASS closure policy: " ^ s)
+
+let rec close_halfspaces srk phi =
+  match Formula.destruct srk phi with
+  | `And terms ->
+    let closed = List.map (close_halfspaces srk) terms in
+    if List.for_all2 Formula.equal terms closed then phi else mk_and srk closed
+  | `Atom (`Arith (`Lt, a, b)) -> mk_leq srk a b
+  | _ -> phi
+
+let rec ordinary_polyhedron srk phi =
+  match Formula.destruct srk phi with
+  | `And terms -> List.for_all (ordinary_polyhedron srk) terms
+  | `Atom (`Arith _) | `Tru | `Fls -> true
+  | _ -> false
+
+(* Fix discrete coordinates, and quantify over a nearby point in every
+   positive-radius open box in the remaining coordinates. *)
+let mixed_closure srk real_symbols phi =
+  let radius = mk_symbol srk ~name:"radius" `TyReal in
+  let eps = mk_const srk radius in
+  let map, nearby, distances =
+    Symbol.Set.fold (fun x (map, nearby, distances) ->
+      let y = mk_symbol srk ~name:"nearby" `TyReal in
+      let v = mk_const srk x and w = mk_const srk y in
+      (Symbol.Map.add x w map, y :: nearby,
+       mk_lt srk (mk_sub srk w v) eps :: mk_lt srk (mk_sub srk v w) eps :: distances))
+      real_symbols (Symbol.Map.empty, [], [])
+  in
+  let in_box = mk_and srk (substitute_map srk map phi :: distances) in
+  let exists_nearby = List.fold_right (mk_exists_const srk) nearby in_box in
+  mk_forall_const srk radius
+    (mk_or srk [mk_leq srk eps (mk_zero srk); exists_nearby])
+  |> SrkZ3.qe srk
+
+let close_control_cubes srk cubes =
+  let discrete = ref 0 and rational = ref 0 and mixed = ref 0 in
+  let changed = ref 0 in
+  let close phi =
+    let vars = symbols phi in
+    let reals = Symbol.Set.filter (fun x -> typ_symbol srk x = `TyReal) vars in
+    let shape =
+      if Symbol.Set.is_empty reals then (incr discrete; `Discrete)
+      else if Symbol.Set.equal reals vars && ordinary_polyhedron srk phi
+      then (incr rational; `Rational)
+      else (incr mixed; `Mixed)
+    in
+    let closed = match closure_policy, shape with
+      | `Original, _ | `Typed, `Discrete -> phi
+      | `Polyhedral, _ | `Typed, `Rational -> close_halfspaces srk phi
+      | `Typed, `Mixed -> mixed_closure srk reals phi
+    in
+    if not (Formula.equal closed phi) then incr changed;
+    closed
+  in
+  let result = List.map close cubes in
+  if Sys.getenv_opt "CLOSURE_STATS" = Some "1" then
+    Printf.eprintf "CLOSURE_CUBES %d %d %d %d\n" !discrete !rational !mixed !changed;
+  result
+
 let get_control_states srk tf =
   let tr_symbols = TF.symbols tf in
   let pre_symbols = TF.pre_symbols tr_symbols in
@@ -342,7 +408,7 @@ let get_control_states srk tf =
   let control_states = project_dnf srk exists_pre (TF.formula tf) in
   (*sink can also just be true given while exact phi used as transition to sink*)
   let sink = mk_or srk (project_dnf srk exists_post (TF.formula tf)) in
-  let control_states' = get_largest_polyhedrons srk control_states in
+  let control_states' = get_largest_polyhedrons srk (close_control_cubes srk control_states) in
   if Sys.getenv_opt "DIAG_TRACE" = Some "1" then
     (Printf.eprintf "DIAG_STATES %d\n" (List.length control_states');
      List.iter (fun p -> Format.eprintf "DIAG_STATE %a@." (Formula.pp srk) p) control_states');
