@@ -18,7 +18,9 @@ let srk = Ctx.context
 include Log.Make(struct let name = "cra" end)
 
 let forward_inv_gen = ref true
-let forward_pred_abs = ref false
+let investigation_mode name = Option.value ~default:"" (Sys.getenv_opt name)
+let forward_mode = investigation_mode "DIAG_FORWARD"
+let forward_pred_abs = ref (forward_mode = "pred" || forward_mode = "old")
 let dump_goals = ref false
 let monotone = ref false
 let prsd = ref false
@@ -236,6 +238,39 @@ let mk_mod_c99 left right =
     (Ctx.mk_neg (Ctx.mk_mod (Ctx.mk_neg left) right))
 
 
+(* ---- sound simplification of (a % c) ==/!= k, c a positive int constant ----
+   srk/Z3 `mod` returns a value in [0,c); C99 remainder takes the dividend's
+   sign.  For c > 0 and |k| < c the following are exact:
+     a % c = 0  <->  mod(a,c) = 0                  (sign-independent)
+     a % c = k  <->  mod(a,c) = k     /\ 0 <= a    (k > 0)
+     a % c = k  <->  mod(a,c) = c + k /\ a <= 0    (k < 0)
+   DUET_MOD_EQ=sound   installs this encoding (sound for C).
+   DUET_MOD_EQ=nosign  drops the sign conjunct.  UNSOUND for negative
+   dividends; used only to measure the precision ceiling. *)
+let mod_eq_mode =
+  match Sys.getenv_opt "DUET_MOD_EQ" with
+  | Some "sound"  -> `Sound
+  | Some "nosign" -> `Nosign
+  | _ -> `Off
+
+let mod_eq_hits = ref 0
+
+let mod_eq_encoding ta c k =
+  incr mod_eq_hits;
+  if Sys.getenv_opt "DUET_MOD_EQ_DEBUG" <> None then
+    Printf.eprintf "[mod_eq] hit #%d: (a mod %d) = %d\n%!" !mod_eq_hits c k;
+  let m = Ctx.mk_mod ta (Ctx.mk_int c) in
+  let residue = if k >= 0 then k else c + k in
+  let sign =
+    match mod_eq_mode with
+    | `Nosign -> []
+    | _ ->
+      if k = 0 then []
+      else if k > 0 then [Ctx.mk_leq (Ctx.mk_int 0) ta]
+      else [Ctx.mk_leq ta (Ctx.mk_int 0)]
+  in
+  Ctx.mk_and (Ctx.mk_eq m (Ctx.mk_int residue) :: sign)
+
 let int_binop op left right =
   match op with
   | Add -> Ctx.mk_add [left; right]
@@ -346,6 +381,12 @@ and tr_bexpr bexpr =
         | Le -> Ctx.mk_leq x y
         | Eq ->
           begin
+            match mod_eq_mode, rx, ry with
+            | ((`Sound | `Nosign),
+               BinaryOp (a, Mod, Constant (CInt (c, _)), _),
+               Constant (CInt (k, _)))
+              when c > 0 && abs k < c -> mod_eq_encoding (tr_expr_val a) c k
+            | _ ->
             if Syntax.get_theory Ctx.context = `LIRR then
               match rx, ry with
               | (BinaryOp (a, Mod, b, _), Constant (CInt (k, _))) ->
@@ -369,6 +410,12 @@ and tr_bexpr bexpr =
           end
         | Ne ->
           begin
+            match mod_eq_mode, rx, ry with
+            | ((`Sound | `Nosign),
+               BinaryOp (a, Mod, Constant (CInt (c, _)), _),
+               Constant (CInt (k, _)))
+              when c > 0 && abs k < c -> Ctx.mk_not (mod_eq_encoding (tr_expr_val a) c k)
+            | _ ->
             if Syntax.get_theory Ctx.context = `LIRR then
             match rx, ry with
             | (BinaryOp (a, Mod, b, _), Constant (CInt (k, _))) ->
@@ -743,6 +790,12 @@ module TSDisplay = ExtGraph.Display.MakeLabeled
     end)
 
 let decorate_transition_system predicates ts entry =
+  if forward_mode = "old" || forward_mode = "interval" then
+    TS.forward_invariants_ivl_pa predicates ts entry
+    |> List.fold_left (fun ts (v, invariant) ->
+        let fresh_id = (Def.mk (Assume Bexpr.ktrue)).did in
+        WG.split_vertex ts v (Weight (K.assume invariant)) fresh_id) ts
+  else
   let abstract_domain =
     TS.product
       (TS.product TS.sign TS.affine_relation)
@@ -1289,7 +1342,7 @@ let _ =
                                ; LossyTranslation.exp ]
          else
            K.domain := product [ Vas.exp
-                               ; PolyhedronGuard.exp
+                               ; (if investigation_mode "DIAG_GUARD" = "wedge" then wedge_lift WedgeGuard.wedge_exp else PolyhedronGuard.exp)
                                ; LossyTranslation.exp ]),
      " Use VAS abstraction");
   CmdLine.register_config
@@ -1297,7 +1350,7 @@ let _ =
      Arg.Unit (fun () ->
          let open Iteration in
          K.domain := product [ Vass.exp
-                             ; PolyhedronGuard.exp
+                             ; (if investigation_mode "DIAG_GUARD" = "wedge" then wedge_lift WedgeGuard.wedge_exp else PolyhedronGuard.exp)
                              ; LossyTranslation.exp ]),
      " Use VASS abstraction");
   CmdLine.register_config

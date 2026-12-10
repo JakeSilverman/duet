@@ -228,11 +228,40 @@ let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
 
 (* Project a formula onto the symbols that satisfy the "exists"
    predicate, and convert to DNF *)
+let normalize_integrality srk plt =
+  let module Vec = Linear.QQVector in
+  let reduce v =
+    Vec.fold (fun dim k result ->
+        let integral =
+          match Linear.sym_of_dim dim with
+          | None -> dim = Linear.const_dim
+          | Some symbol -> typ_symbol srk symbol = `TyInt
+        in
+        let k = if integral then QQ.sub k (QQ.of_zz (QQ.floor k)) else k in
+        Vec.add_term k dim result) v Vec.zero
+  in
+  let normalized xs = List.map reduce xs |> List.sort_uniq Vec.compare in
+  let lattice_part =
+    normalized (PLT.lattice_part plt) |> List.filter (fun v -> not (Vec.equal v Vec.zero))
+  in
+  let tiling_part = normalized (PLT.tiling_part plt) in
+  PLT.make_plt_constraints ~lattice_part ~tiling_part (PLT.poly_part plt)
+
 let project_dnf srk exists phi =
+  (* PLT model-based projection requires LIRA atoms: linearize (sound
+     over-approximation), then eliminate floor/mod/div and ite, and push
+     negations into atoms. *)
   let phi =
-    rewrite srk ~down:(pos_rewriter srk) phi
+    (if Sys.getenv_opt "DIAG_PRE" = Some "exactfirst" then
+       Nonlinear.linearize srk (eliminate_floor_mod_div srk phi)
+     else Nonlinear.linearize srk phi)
+    |> eliminate_floor_mod_div srk
+    |> eliminate_ite srk
+    |> rewrite srk ~down:(pos_rewriter srk)
     |> SrkSimplify.simplify_terms srk
   in
+  let exception Cover_budget in
+  let enumerate use_lattice =
   let module Solver = Smt.StdSolver in
   let solver = Solver.make srk in
   Solver.add solver [phi];
@@ -241,10 +270,11 @@ let project_dnf srk exists phi =
     | None -> false
     | Some k -> not (exists k)
   in
-  let rec go cubes =
+  let rec go count cubes =
     match Solver.get_model solver with
     | `Unsat -> cubes
     | `Unknown -> assert false
+    | `Sat _ when use_lattice && count >= 16 -> raise Cover_budget
     | `Sat m ->
        match PLT.select_cube srk phi m with
        | None -> assert false
@@ -255,14 +285,21 @@ let project_dnf srk exists phi =
             | None -> QQ.one
           in
           let cube =
-            PLT.make_plt_constraints (PLT.poly_part (PLT.plt_of_cube cube))
+            (if use_lattice
+             then PLT.plt_of_cube cube
+             else PLT.make_plt_constraints (PLT.poly_part (PLT.plt_of_cube cube)))
             |> PLT.local_project_plt ~elim valuation
+            |> normalize_integrality srk
             |> PLT.formula_of_plt srk
           in
           Solver.add solver [mk_not srk cube];
-          go (cube :: cubes)
+          go (count + 1) (cube :: cubes)
   in
-  go []
+  go 0 []
+  in
+  try enumerate true with Cover_budget ->
+    if Sys.getenv_opt "DIAG_TRACE" = Some "1" then Printf.eprintf "DIAG_POLY_FALLBACK after 16 projected cubes\n%!";
+    enumerate false
 
 (*Given a set of control, combine control states that overlap*)
 let get_largest_polyhedrons srk control_states =
@@ -306,6 +343,9 @@ let get_control_states srk tf =
   (*sink can also just be true given while exact phi used as transition to sink*)
   let sink = mk_or srk (project_dnf srk exists_post (TF.formula tf)) in
   let control_states' = get_largest_polyhedrons srk control_states in
+  if Sys.getenv_opt "DIAG_TRACE" = Some "1" then
+    (Printf.eprintf "DIAG_STATES %d\n" (List.length control_states');
+     List.iter (fun p -> Format.eprintf "DIAG_STATE %a@." (Formula.pp srk) p) control_states');
   BatArray.of_list control_states', sink
 
 
@@ -816,6 +856,8 @@ let exp_t solver sccsform loop_counter =
       in
       Symbol.Set.filter (fun x ->
           not (Symbol.Set.mem x numeric)
+          && (Sys.getenv_opt "DIAG_LINK" <> Some "stable" ||
+              not (Symbol.Set.mem x (IS.get_numeric_constants solver)))
           && (match typ_symbol srk x with
               | `TyFun _ -> false
               | _ -> true))

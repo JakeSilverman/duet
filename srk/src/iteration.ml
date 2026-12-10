@@ -246,7 +246,19 @@ module PolyhedronGuard = struct
       |> List.map (mk_const srk)
       |> Array.of_list
     in
-    let abs_solver = Solver.get_abstract_solver solver in
+    let abs_solver =
+      match Solver.get_theory solver with
+      | `LIRR -> Solver.get_abstract_solver solver
+      | `LIRA ->
+        (* Convex hull via PLT requires LIRA atoms: linearize first. *)
+        let preprocess phi =
+          Nonlinear.linearize srk phi
+          |> eliminate_floor_mod_div srk
+          |> eliminate_ite srk
+          |> rewrite srk ~down:(pos_rewriter srk)
+        in
+        Abstract.Solver.make srk ~theory:`LIRA ~preprocess (Solver.get_formula solver)
+    in
     let pre =
       Abstract.ClosedConvexHull.abstract abs_solver pre_simulation
       |> DD.enum_constraints
