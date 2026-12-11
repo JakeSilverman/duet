@@ -112,11 +112,6 @@ let unify matrices =
 
 let map_terms srk xs = List.map (fun (var : Syntax.symbol) -> mk_const srk var) xs
 
-let ident_matrix_real n =
-  BatList.fold_left (fun matr dim  ->
-      M.add_entry dim dim (QQ.of_int 1) matr) M.zero (BatList.of_enum (0--n))
-
-
 (*Determine if there exists a transition from cs1 to cs2
  * using transition system phi*)
 let exists_transition srk cs1 cs2 tr_symbols phi =
@@ -154,9 +149,6 @@ let pp solver formatter vasses =
 (*Computes vass for a given list of control states and formula*)
 let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
   (* Restrict phi to configurations that model a control state *)
-  let postify = substitute_map srk (TF.post_map srk tr_symbols) in
-  let postified_cs = List.map postify cs_lst in
-  let phi' = mk_and srk [mk_or srk cs_lst; mk_or srk postified_cs; phi] in
   (*pre_graph represents adjacency (transformers, sim) graph for control states
    * prior to converting all cells of graph to use same sim matrix*)
   let pre_graph = BatArray.init 
@@ -177,7 +169,7 @@ let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
               (mk_and srk 
                  [(List.nth cs_lst ind1); 
                   postify (List.nth cs_lst ind2);
-                  phi']) 
+                  phi]) 
           in
           (v, s_lst))
         arr
@@ -206,13 +198,20 @@ let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
          (BatArray.init (List.length cs_lst) 
             (fun _ -> (TSet.empty))))
   in
+  let image_mul left right =
+    M.rowsi left |> BatEnum.fold (fun result (i, row) ->
+      let product = M.vector_left_mul row right in
+      let rebuilt = V.enum product |> BatEnum.fold (fun acc (coefficient, j) ->
+        V.add_term coefficient j acc) V.zero in
+      M.add_row i rebuilt result) M.zero
+  in
   let rec apply_images base_img imglist ind1 ind2 =
     match imglist with
     | (r1, r2) :: tl ->
       let r1 = unify r1 in
       let r2 = unify r2 in
-      let r1' = M.mul base_img r1 in
-      let r2' = M.mul base_img r2 in
+      let r1' = image_mul base_img r1 in
+      let r2' = image_mul base_img r2 in
       let (v, _) = pre_graph.(ind1).(ind2) in
       let v' = coprod_compute_image v [r2'] in
       graph.(ind1).(ind2)<-v';
@@ -221,8 +220,8 @@ let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
       apply_images r1' tl ind1' ind2'
     | [] -> ()
   in
-  (*TODO: 100 is magic number. should be something like largest s*)
-  apply_images (ident_matrix_real 100) imglist 
+  let dimensions = SrkUtil.Int.Set.elements (M.row_set (unify s_lst)) in
+  apply_images (M.identity dimensions) imglist
     ((List.length cs_lst) - 1) ((List.length cs_lst) - 1);
   {control_states=Array.of_list cs_lst;graph;s_lst}
 
@@ -407,7 +406,16 @@ let get_control_states srk tf =
   in
   let control_states = project_dnf srk exists_pre (TF.formula tf) in
   (*sink can also just be true given while exact phi used as transition to sink*)
-  let sink = mk_or srk (project_dnf srk exists_post (TF.formula tf)) in
+  let sink =
+    if !SummaryCounts.rational || Sys.getenv_opt "DUET_TERMINAL_SINK" <> Some "symbolic" then mk_or srk (project_dnf srk exists_post (TF.formula tf))
+    else begin
+      let rename = Memo.memo (fun sym ->
+          if exists_post sym then mk_const srk sym
+          else mk_const srk (mk_symbol srk ~name:"sink_witness" (typ_symbol srk sym)))
+      in
+      substitute_const srk rename (TF.formula tf)
+    end
+  in
   let control_states' = get_largest_polyhedrons srk (close_control_cubes srk control_states) in
   if Sys.getenv_opt "DIAG_TRACE" = Some "1" then
     (Printf.eprintf "DIAG_STATES %d\n" (List.length control_states');
@@ -484,7 +492,12 @@ let split_terms_add_to_one srk local_s_t =
 
 
 let upper_bound_nonneg_terms srk terms upper_bound = 
-  mk_and srk  (BatList.map 
+  if !SummaryCounts.rational then
+    let choices = List.init (upper_bound + 1) (mk_int srk) in
+    mk_and srk (List.map (fun var ->
+        mk_or srk (List.map (mk_eq srk var) choices)) terms)
+  else
+    mk_and srk  (BatList.map 
                  (fun var -> mk_and srk 
                      [mk_leq srk (mk_zero srk) var;
                       mk_leq srk var (mk_real srk (QQ.of_int upper_bound))]) 
@@ -661,7 +674,7 @@ let rec create_n_intvars srk num vars basename =
   begin match num <= 0 with
     | true -> List.rev vars
     | false -> create_n_intvars srk (num - 1) 
-                 ((mk_symbol srk ~name:(basename^(string_of_int num)) `TyInt) :: vars
+                 ((mk_symbol srk ~name:(basename^(string_of_int num)) (SummaryCounts.witness_type ())) :: vars
                  ) basename
   end
 
@@ -733,7 +746,56 @@ let transformers_post_conds_constrs srk cs transformersmap gamma_trans
         transformersmap)
 
 
+(* At integer path lengths, consider concrete endpoints Sx and Sx'. When
+   all resettable rows track multiples of a conserved form, and one copy is
+   always reset to zero, positive paths start and finish with that form zero.
+   The other copies stay zero along every control path. *)
+let compact_conserved_copies vass =
+  let blocks, _ =
+    List.fold_left (fun (acc, offset) block ->
+      ((offset, block) :: acc, offset + M.nb_rows block)) ([], 0) vass.s_lst
+  in
+  let labels = Array.fold_left (Array.fold_left TSet.union) TSet.empty vass.graph in
+  let increments t i = ZZ.equal (Z.coeff i t.a) ZZ.one in
+  let additive, others = List.partition (fun (i, _) ->
+    TSet.for_all (fun t -> increments t i) labels) blocks in
+  let always_reset (i, _) = TSet.for_all (fun t -> not (increments t i)) labels in
+  match additive, List.find_opt always_reset others with
+  | [(offset, base)], Some (reset, anchor) when M.nb_rows anchor = 1 ->
+    let copies = List.for_all (fun (i, block) ->
+      M.nb_rows block = 1 &&
+      Linear.divide_right block anchor <> None &&
+      TSet.for_all (fun t -> QQ.equal (V.coeff i t.b) QQ.zero) labels) others in
+    if not copies then vass
+    else begin match Linear.divide_right anchor base with
+    | None -> vass
+    | Some change ->
+      let conserved t = V.enum (M.row 0 change) |> BatEnum.fold (fun delta (q,j) ->
+        QQ.add delta (QQ.mul q (V.coeff (offset+j) t.b))) QQ.zero |> QQ.equal QQ.zero in
+      if not (TSet.for_all conserved labels) then vass
+      else begin
+        let n = M.nb_rows base in
+        let indices = List.init n (fun j -> offset+j) @ [reset] in
+        let project t =
+          let a, b, _ = List.fold_left (fun (a,b,j) i ->
+            (Z.add_term (Z.coeff i t.a) j a, V.add_term (V.coeff i t.b) j b, j+1))
+            (Z.zero,V.zero,0) indices in
+          {a; b}
+        in
+        let graph = Array.map (Array.map (fun edge ->
+          TSet.fold (fun t acc -> TSet.add (project t) acc) edge TSet.empty)) vass.graph in
+        {vass with s_lst=[base;anchor]; graph}
+      end
+    end
+  | _ -> vass
+
 let closure_of_an_scc srk tr_symbols loop_counter vass =
+  let vass =
+    if SummaryCounts.witness_type () = `TyInt &&
+       Sys.getenv_opt "DUET_USED_EDGE_POST" = Some "off" && List.length vass.s_lst >= 32
+    then compact_conserved_copies vass else vass
+  in
+
   let cs, graph, s_lst = vass.control_states, vass.graph, vass.s_lst in
   let local_s_t = create_local_s_t srk (Array.length cs) in
   let constr1 = split_terms_add_to_one srk local_s_t in
@@ -781,7 +843,9 @@ let closure_of_an_scc srk tr_symbols loop_counter vass =
     let constr8 = set_flow_source srk distvarsmaster (fst (List.split local_s_t)) in
     let constr9 = dist_vars_path srk distvarsmaster transformersmap master entry in
     let constr10 = dist_inf_constr srk distvarsmaster local_s_t entry exit master in
-    let constr11 = transformers_post_conds_constrs srk cs 
+    let constr11 =
+      if Sys.getenv_opt "DUET_USED_EDGE_POST" = Some "off" then mk_true srk
+      else transformers_post_conds_constrs srk cs
         transformersmap gamma_trans (term_list srk s_lst tr_symbols) master tr_symbols
     in
     let constr12 = coh_classes_last_reset_constr srk coh_class_pairs 
@@ -834,6 +898,26 @@ let no_dups_ordering srk ordering_vars =
 *)
 let seq_scc_constrs srk ordering_vars sources loop_counters sink_ordering 
     scc_closures symmappings tr_symbols phi skolemmappings =
+  let n = Array.length ordering_vars in
+  let share = n >= 3 in
+  let subst pairs = substitute_map srk (TF.post_map srk pairs) in
+  let out = if share then Array.init n (fun _ ->
+      List.map (fun (_,post) -> mk_symbol srk ~name:"link_post" (typ_symbol srk post)) tr_symbols)
+    else [||] in
+  let active = if share then Array.init n (fun _ -> mk_const srk (mk_symbol srk ~name:"take_link" `TyBool))
+    else [||] in
+  let exact i target =
+    subst skolemmappings.(i)
+      (subst (List.map2 (fun (_,post) dest -> post,dest) tr_symbols target)
+         (subst (merge_mappings tr_symbols symmappings.(i) false false) phi)) in
+  let link i j =
+    let destination = List.map fst symmappings.(j) in
+    if not share then exact i destination else
+      mk_and srk (active.(i) :: List.map2 (fun a b ->
+          mk_eq srk (mk_const srk a) (mk_const srk b)) out.(i) destination) in
+  let obligations = if not share then [] else
+      Array.to_list (Array.mapi (fun i enabled -> mk_if srk enabled (exact i out.(i))) active) in
+  let pairs =
   mk_and srk (BatList.flatten (BatArray.to_list (BatArray.mapi (fun ind1 o_var1 ->
       BatArray.to_list (BatArray.mapi (fun ind2 o_var2 ->
           if ind1 <> ind2 then(
@@ -848,7 +932,6 @@ let seq_scc_constrs srk ordering_vars sources loop_counters sink_ordering
              * Finally, if both scci and sccj are used, then there
              * is a transition from scci to sccj.
              *)
-            let subst symbol_pairs = substitute_map srk (TF.post_map srk symbol_pairs) in
             mk_if srk (mk_eq srk o_var1 (mk_sub srk o_var2 (mk_one srk)))
               (*scci unused*)
               (mk_ite srk (mk_eq srk (mk_add srk sources.(ind1)) (mk_zero srk))
@@ -862,15 +945,11 @@ let seq_scc_constrs srk ordering_vars sources loop_counters sink_ordering
                                   mk_eq srk sink_ordering o_var1]);
                      (* scci used and sccj used*)
                      mk_and srk [scc_closures.(ind2);
-                                 (subst skolemmappings.(ind1)
-                                    (subst (merge_mappings tr_symbols
-                                                    symmappings.(ind2) true true) 
-                                       (subst (merge_mappings tr_symbols
-                                                       symmappings.(ind1) 
-                                                       false false) phi)));
+                                 link ind1 ind2;
                                  mk_leq srk o_var2 sink_ordering]])))
           else (mk_true srk)) ordering_vars)) 
-      ordering_vars)))
+      ordering_vars))) in
+  mk_and srk (pairs :: obligations)
 
 (* Constraint requiring scc in place 0 to be "used", and linking this scc unprimed vars
  * up with real initial vals for respective vars *)
@@ -910,7 +989,7 @@ let exp_t solver sccsform loop_counter =
     let symmappings = BatArray.append symmappings (BatArray.make 1 sink_mapping) in
     (* Each scc has its own loop counter *)
     let subloop_counters = BatArray.mapi (fun ind1 _ ->
-        mk_const srk ((mk_symbol srk ~name:("counter_"^(string_of_int ind1)) `TyInt))) 
+        mk_const srk ((mk_symbol srk ~name:("counter_"^(string_of_int ind1)) (SummaryCounts.witness_type ())))) 
         symmappings in
     (* Skolem vars in phi will need own copy of var when linking between
        sccs.  So do non-numeric transition symbols (e.g., Booleans), which
@@ -961,11 +1040,13 @@ let exp_t solver sccsform loop_counter =
     let sources = BatArray.append sources 
         (BatArray.make 1 [(mk_real srk (QQ.of_int 1))]) in
     let scc_ordering_pre_sink = BatArray.mapi (fun ind1 _ ->
-        mk_const srk ((mk_symbol srk ~name:("ordering_"^(string_of_int ind1)) `TyInt))) 
+        mk_const srk ((mk_symbol srk ~name:("ordering_"^(string_of_int ind1)) (SummaryCounts.witness_type ())))) 
         sccsform.vasses in
-    let sink_ordering = mk_const srk (mk_symbol srk ~name:("ordering_SINK") `TyInt) in
+    let sink_ordering = mk_const srk (mk_symbol srk ~name:("ordering_SINK") (SummaryCounts.witness_type ())) in
     let scc_ordering = BatArray.append scc_ordering_pre_sink 
         (BatArray.make 1 sink_ordering) in
+    let ranked scc_ordering =
+    let sink_ordering = scc_ordering.(Array.length scc_ordering - 1) in
     let constr1 = mk_all_nonnegative srk (Array.to_list subloop_counters) in 
     let constr2 = upper_bound_nonneg_terms srk (Array.to_list scc_ordering) 
         ((BatArray.length sccclosures) - 1) in
@@ -977,8 +1058,12 @@ let exp_t solver sccsform loop_counter =
         tr_symbols in
     let constr6 = mk_eq srk 
         (mk_add srk (sink_ordering :: (BatArray.to_list subloop_counters))) loop_counter in
+    mk_and srk [constr1; constr2; constr3; constr4; constr5; constr6] in
+    let positive = if Array.length scc_ordering = 2 then
+        mk_or srk [ranked [|mk_zero srk; mk_one srk|]; ranked [|mk_one srk; mk_zero srk|]]
+      else ranked scc_ordering in
     let result = mk_or srk 
-        [mk_and srk [constr1; constr2; constr3; constr4; constr5; constr6];
+        [positive;
          no_trans_taken srk loop_counter tr_symbols] in
     result
   )

@@ -164,6 +164,10 @@ module Make
       (T.transform tr)
 
   (* Interval abstract domain *)
+  (* Each query has its own solver or optimizer. The context only owns ASTs
+     and the common 100 ms timeout. *)
+  let forward_context = lazy (Z3.mk_context [("timeout", "100")])
+
   module Box = struct
 
     (* Variables not belonging to an interval store are implicitly mapped to
@@ -243,7 +247,7 @@ module Make
       mk_and srk (!boxes)
 
     let transform (_s, label, _t) prop =
-      let context = Z3.mk_context [("timeout", "100")] in
+      let context = Lazy.force forward_context in
       match prop, label with
       | Bottom, _ -> Bottom
       | Store store, Call (_, _) ->
@@ -340,7 +344,7 @@ module Make
       let guard =
         mk_and srk ((Box.to_formula store)::(PS.elements predicates))
       in
-      let context = Z3.mk_context [("timeout", "100")] in
+      let context = Lazy.force forward_context in
       let variables =
         let add_vars predicate =
           Symbol.Set.fold (fun s vars ->
@@ -425,7 +429,7 @@ module Make
         match Box.transform (s, Weight tr', t) (Box.Store store) with
         | Box.Bottom -> Bottom
         | Box.Store store' ->
-          let context = Z3.mk_context [("timeout", "100")] in
+          let context = Lazy.force forward_context in
 
           let predicates' =
             let solver = SrkZ3.Solver.make ~theory:"QF_LIRA" ~context srk in

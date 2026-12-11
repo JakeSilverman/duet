@@ -159,7 +159,7 @@ let simplify_terms_rewriter srk : ('a, typ_fo) Syntax.rewriter =
     | _ -> expr
 
 let simplify_terms srk expr =
-  rewrite srk ~up:(simplify_terms_rewriter srk) expr
+  rewrite_shared srk ~up:(simplify_terms_rewriter srk) expr
 
 let purify_rewriter srk table =
   fun expr ->

@@ -115,20 +115,20 @@ let create_exp_vars srk s_lst transformers =
               mk_zero srk
             else
               let name = Format.sprintf "K%d,%d" (List.length s_lst) i in
-              mk_const srk (mk_symbol srk ~name `TyInt))
+              mk_const srk (mk_symbol srk ~name (SummaryCounts.witness_type ())))
           transformers
       in
       (*Create R vars*)
       let rvar =
         (* If no transformer resets coherence class i, r_i is -1. *)
         if List.exists (fun tr -> ZZ.equal ZZ.zero (Z.coeff coh_rep tr.a)) transformers then
-          mk_const srk  (mk_symbol srk ~name:("R"^(string_of_int (List.length s_lst))) `TyInt)
+          mk_const srk  (mk_symbol srk ~name:("R"^(string_of_int (List.length s_lst))) (SummaryCounts.witness_type ()))
         else
           mk_real srk (QQ.of_int (-1))
       in
       (*Create KSum vars*)
       let ksum =
-        mk_const srk (mk_symbol srk ~name:("KSUM"^(string_of_int (List.length s_lst))) `TyInt)
+        mk_const srk (mk_symbol srk ~name:("KSUM"^(string_of_int (List.length s_lst))) (SummaryCounts.witness_type ()))
       in
 
       (*Create S vars*)
@@ -338,6 +338,60 @@ let exp_base_helper srk (_ : (symbol * symbol) list) loop_counter s_lst transfor
 
 
 (*Compute closure*)
+(* If all resettable coordinates are copies of one conserved concrete form
+   and their additions are zero, a nonempty path forces the form to zero
+   whenever some copy is reset by every transformer. On concrete endpoints
+   the additive block and this one equality characterize integer reachability. *)
+let conserved_reset_exp srk symbols loop_counter blocks transformers =
+  let indexed_blocks, _ =
+    List.fold_left (fun (indexed, offset) block ->
+      ((offset, block) :: indexed, offset + M.nb_rows block)) ([], 0) blocks
+  in
+  let is_increment t i = ZZ.equal (Z.coeff i t.a) ZZ.one in
+  let add_blocks, reset_blocks = List.partition (fun (i, _) ->
+    List.for_all (fun t -> is_increment t i) transformers) indexed_blocks in
+  match add_blocks, reset_blocks with
+  | [(offset, additive)], (_, sample) :: _ when M.nb_rows sample = 1 ->
+    let form = M.row 0 sample in
+    let is_copy (i, block) =
+      M.nb_rows block = 1 && V.equal (M.row 0 block) form &&
+      List.for_all (fun t -> QQ.equal (V.coeff i t.b) QQ.zero) transformers
+    in
+    let resets_on_every_step (i, _) =
+      List.for_all (fun t -> not (is_increment t i)) transformers
+    in
+    if not (List.for_all is_copy reset_blocks &&
+            List.exists resets_on_every_step reset_blocks) then None
+    else begin match Linear.divide_right sample additive with
+    | None -> None
+    | Some change ->
+      let coefficients = M.row 0 change in
+      let conserved t =
+        V.enum coefficients |> BatEnum.fold (fun delta (q, j) ->
+          QQ.add delta (QQ.mul q (V.coeff (offset + j) t.b))) QQ.zero
+        |> QQ.equal QQ.zero
+      in
+      if not (List.for_all conserved transformers) then None
+      else
+        let counts = List.map (fun t ->
+          (mk_const srk (mk_symbol srk ~name:"N" `TyInt), t)) transformers in
+        let pre = substitute_map srk (TF.pre_map srk symbols) in
+        let update (j, row) =
+          let post = Linear.of_linterm srk row in
+          let increments = List.map (fun (n, t) ->
+            mk_mul srk [n; mk_real srk (V.coeff (offset + j) t.b)]) counts in
+          mk_eq srk post (mk_add srk (pre post :: increments))
+        in
+        let n = List.map fst counts in
+        Some (mk_and srk
+          (mk_all_nonnegative srk n ::
+           mk_eq srk loop_counter (mk_add srk n) ::
+           mk_or srk [mk_eq srk loop_counter (mk_zero srk);
+                      mk_eq srk (Linear.of_linterm srk form) (mk_zero srk)] ::
+           List.map update (BatList.of_enum (M.rowsi additive))))
+    end
+  | _ -> None
+
 let exp_t solver vabs loop_counter =
   let srk = IS.get_context solver in
   let tr_symbols = IS.get_numeric_symbols solver in
@@ -345,7 +399,13 @@ let exp_t solver vabs loop_counter =
   (* if top*)  
   if(M.nb_rows (unify s_lst) = 0) 
   then mk_true srk
-  else (
+  else match
+    if SummaryCounts.witness_type () = `TyInt && List.length s_lst > 2 then
+      conserved_reset_exp srk tr_symbols loop_counter s_lst (TSet.to_list v)
+    else None
+  with
+  | Some phi -> phi
+  | None -> (
     let (formula, (coh_class_pairs, kvarst, ksumst)) = exp_base_helper srk tr_symbols
         loop_counter s_lst (TSet.to_list v) in
     let constr1 = exp_sx_constraints srk coh_class_pairs

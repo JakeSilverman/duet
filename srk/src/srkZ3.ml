@@ -405,6 +405,39 @@ let formula_of_z3 context phi =
   | `Formula phi -> phi
   |  _ -> invalid_arg "formula_of"
 
+(* Keep one Z3 AST per source node during a large translation. The
+   existing translator handles special symbols, coercions and binders. *)
+let translate_shared srk z3 phi =
+  let table = Expr.HT.create 1023 in
+  let rec visit e =
+    if Expr.HT.mem table e then Expr.HT.find table e else begin
+      let label, args = Expr.destruct_sexpr srk e in
+      let result = match label,args with
+        | And,_ -> Z3.Boolean.mk_and z3 (List.map visit args)
+        | Or,[a;b] ->
+          let a = visit a and b = visit b in
+          if Z3.Boolean.is_not a then Z3.Boolean.mk_implies z3 (List.hd (Z3.Expr.get_args a)) b
+          else Z3.Boolean.mk_or z3 [a;b]
+        | Or,_ -> Z3.Boolean.mk_or z3 (List.map visit args)
+        | Not,[a] -> Z3.Boolean.mk_not z3 (visit a)
+        | (Eq | ArrEq),[a;b] -> Z3.Boolean.mk_eq z3 (visit a) (visit b)
+        | Leq,[a;b] -> Z3.Arithmetic.mk_le z3 (visit a) (visit b)
+        | Lt,[a;b] -> Z3.Arithmetic.mk_lt z3 (visit a) (visit b)
+        | Add,_ -> Z3.Arithmetic.mk_add z3 (List.map visit args)
+        | Mul,_ -> Z3.Arithmetic.mk_mul z3 (List.map visit args)
+        | Neg,[a] -> Z3.Arithmetic.mk_unary_minus z3 (visit a)
+        | Ite,[a;b;c] -> Z3.Boolean.mk_ite z3 (visit a) (visit b) (visit c)
+        | _ -> z3_of_expr srk z3 e in
+      Expr.HT.add table e result; result
+    end in
+  visit (phi :> (_,typ_fo) expr)
+
+let legacy_formula = z3_of_formula
+let z3_of_formula srk z3 =
+  let legacy = legacy_formula srk z3 in
+  fun phi -> if size phi < 1000 then legacy phi else translate_shared srk z3 phi
+
+
 let expr_of_z3 context expr = of_z3 context sym_of_decl expr
 
 type 'a solver =

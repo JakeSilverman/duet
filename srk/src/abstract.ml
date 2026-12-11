@@ -744,6 +744,18 @@ module ClosedConvexHull = struct
       abstract_by ~man solver ~bottom (`LIRR (abstract_lirr man srk terms)) terms
     | `LIRA ->
       let abs = Plt.ConvexHull.cch_lira ~man srk terms in
+      let cache = Expr.HT.create 17 in
+      let calls = ref 0 in
+      let abs ((formula,model) as query) =
+        incr calls;
+        if (Array.length terms < 6 && !calls <= 3) || (Array.length terms < 4 && !calls <= 16) then abs query else
+        let atoms = Option.get (Interpretation.select_implicant model formula) in
+        let key = mk_and srk atoms in
+        let candidate = if Expr.HT.mem cache key then Expr.HT.find cache key else begin
+            let h = Option.map fst (ProjectHull.image ~man srk terms atoms model) in
+            Expr.HT.add cache key h; h end in
+        match candidate with Some h -> h, (fun i -> Interpretation.evaluate_term model terms.(i))
+        | None -> abs query in
       abstract_by ~man solver ~bottom (`LIRA abs) terms
 
 end

@@ -912,6 +912,245 @@ let mk_query ts entry =
      else
        (module TransitionDom))
 
+(* The affine-hull and polyhedral operations in these domains consume LIRA.
+   Reuse the original solver when the loop body is already linear. *)
+let with_linear_loop_body exp solver count =
+  let module S = Iteration.Solver in
+  let srk = S.get_context solver in
+  match S.get_theory solver with
+  | `LIRR -> exp solver count
+  | `LIRA ->
+    let tf = S.get_transition_formula solver in
+    let linear = TransitionFormula.linearize srk tf in
+    if Syntax.Formula.equal (TransitionFormula.formula tf) (TransitionFormula.formula linear)
+    then exp solver count
+    else exp (S.make srk ~theory:`LIRA linear) count
+
+let boundary_counts = ref false
+
+module BoundaryWeight = struct
+  module B = ConsumerSummary
+  type var = V.t
+  type t = K.t B.t
+  let zero = B.shared K.zero
+  let one = B.shared K.one
+  let assume f = B.shared (K.assume f)
+  let add = B.map2 K.add
+  let mul = B.map2 K.mul
+  let exists p = B.map (K.exists p)
+  let star =
+    let count rational body =
+      if Sys.getenv_opt "DUET_BOUNDARY_TRACE" = Some "1" then
+        Printf.eprintf "BOUNDARY_STAR %s\n%!" (if rational then "reusable" else "terminal");
+      SummaryCounts.with_rational rational K.star body
+    in
+    B.star ~terminal:(count false) ~reusable:(count true)
+  let pp fmt w = K.pp fmt (B.final w)
+  let guard w = K.guard (B.final w)
+  let transform w = K.transform (B.final w)
+  let mem_transform v w = K.mem_transform v (B.final w)
+  let get_transform v w = K.get_transform v (B.final w)
+end
+
+module BoundaryTS = TransitionSystem.Make(Ctx)(V)(BoundaryWeight)
+
+module BoundaryDom = struct
+  type weight = BoundaryWeight.t
+  type abstract_weight = weight
+  let abstract x = x
+  let concretize x = x
+  let equal = ConsumerSummary.equal K.equal
+  let widen = ConsumerSummary.map2 K.widen
+end
+
+let assertion_paths ts entry =
+  if !boundary_counts then begin
+    (* At this point CRA has decorated the graph with forward invariants.
+       TS.simplify only contracted non-loop vertices. Path-expression
+       evaluation, including calls and recursive summaries, starts here. *)
+    let lifted = WG.fold_vertex (fun v g -> WG.add_vertex g v) ts BoundaryTS.empty in
+    let lifted = WG.fold_edges (fun (u, w, v) g ->
+        let w = match w with
+          | Weight x -> Weight (ConsumerSummary.shared x)
+          | Call (en, ex) -> Call (en, ex)
+        in WG.add_edge g u w v) ts lifted in
+    let query = BoundaryTS.mk_query lifted entry (module BoundaryDom) in
+    fun v -> ConsumerSummary.final (BoundaryTS.path_weight query v)
+  end else
+    let query = mk_query ts entry in
+    TS.path_weight query
+
+(* A bounded second decision procedure for large final arithmetic assertions.
+   The alternate checker sees the original typed formula. Only an UNSAT
+   answer discharges the assertion. *)
+let try_simplex_assertions = Sys.getenv_opt "DUET_ASSERT_SIMPLEX" = Some "1"
+let simplex_context = lazy (Z3.mk_context [])
+
+let simplex_unsat phi =
+  let open Syntax in
+  let eligible () =
+    let seen = Expr.HT.create 127 in
+    let has_conditional = ref false in
+    let rec visit e =
+      if Expr.HT.mem seen e then true else begin
+        Expr.HT.add seen e ();
+        let label, children = Expr.destruct_sexpr srk e in
+        match label with
+        | True | False | And | Or | Not | Eq | Leq | Lt | Add | Neg
+        | Real _ -> List.for_all visit children
+        | Ite -> has_conditional := true; List.for_all visit children
+        | Mul ->
+          let nonconstant child =
+            match Expr.destruct_sexpr srk child with Real _, [] -> false | _ -> true in
+          List.length (List.filter nonconstant children) <= 1 && List.for_all visit children
+        | App s -> children = [] &&
+          (match typ_symbol srk s with `TyReal | `TyInt | `TyBool -> true | _ -> false)
+        | _ -> false
+      end
+    in
+    visit (phi :> (_, typ_fo) expr) && !has_conditional
+  in
+  try_simplex_assertions && get_theory srk = `LIRA && size phi >= 16384 &&
+  eligible () &&
+  (try
+     let ctx = Lazy.force simplex_context in
+     let params = Z3.Params.mk_params ctx in
+     Z3.Params.add_int params (Z3.Symbol.mk_string ctx "arith.solver") 2;
+     let tactic = Z3.Tactic.using_params ctx (Z3.Tactic.mk_tactic ctx "smt") params in
+     let solver = Z3.Solver.mk_solver_t ctx (Z3.Tactic.try_for ctx tactic 3500) in
+     Z3.Solver.add solver [SrkZ3.z3_of_formula srk ctx phi];
+     Z3.Solver.check solver [] = Z3.Solver.UNSATISFIABLE
+   with Z3.Error _ -> false)
+
+(* A definitive answer on the typed arithmetic assertion is sufficient. *)
+(* Use small top-level polynomial conjuncts twice. An inconsistent real
+   relaxation rules out the full query. An integer core model is accepted
+   only when its values extend to a model of the rest of the assertion. *)
+let sliced_check ctx phi =
+  let open Syntax in
+  let rec flatten acc p = match Formula.destruct srk p with
+    | `And xs -> List.fold_left flatten acc xs | _ -> p::acc in
+  let pieces = flatten [] phi in
+  let polynomial p =
+    let nonlinear = ref false in
+    let rec visit e =
+      let label,args = Expr.destruct_sexpr srk e in
+      let allow = match label with
+        | True | False | Not | Eq | Leq | Lt | Neg | Add | Real _ -> true
+        | Mul ->
+          if List.length (List.filter (fun x -> match Expr.destruct_sexpr srk x with
+              Real _,[] -> false | _ -> true) args) >= 2 then nonlinear := true; true
+        | App k -> args=[] && typ_symbol srk k = `TyInt
+        | _ -> false in
+      allow && List.for_all visit args in
+    if size p <= 200 && visit (p :> (_,typ_fo) expr) then Some (!nonlinear,symbols p) else None in
+  let annotated = List.map (fun p -> p,polynomial p) pieces in
+  let vars = List.fold_left (fun vs -> function
+        | _,Some (true,ws) -> Symbol.Set.union ws vs | _ -> vs) Symbol.Set.empty annotated in
+  let n = Symbol.Set.cardinal vars in
+  if n = 0 || n > 7 then `Unknown else
+  let core,rest = List.partition (function _,Some (_,s) -> Symbol.Set.subset s vars | _ -> false) annotated in
+  let core = mk_and srk (List.map fst core) and rest = mk_and srk (List.map fst rest) in
+  let set_cap solver budget =
+    let params = Z3.Params.mk_params ctx in
+    Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") budget;
+    Z3.Solver.set_parameters solver params in
+  let reals = Symbol.Set.fold (fun x m -> Symbol.Map.add x (mk_const srk (mk_symbol srk `TyReal)) m)
+        vars Symbol.Map.empty in
+  let real_solver = Z3.Solver.mk_solver_s ctx "QF_NRA" in
+  set_cap real_solver 850;
+  Z3.Solver.add real_solver [SrkZ3.z3_of_formula srk ctx (substitute_map srk reals core)];
+  if Z3.Solver.check real_solver [] = Z3.Solver.UNSATISFIABLE then `Unsat else
+  let large = Z3.Solver.mk_solver ctx None in
+  set_cap large 1100;
+  let zrest = SrkZ3.z3_of_formula srk ctx rest and zcore = SrkZ3.z3_of_formula srk ctx core in
+  Z3.Solver.add large [zrest];
+  let model solver = Option.get (Z3.Solver.get_model solver) in
+  let sat = Z3.Solver.SATISFIABLE in
+  if Z3.Solver.check large [] = sat &&
+     (match Z3.Model.eval (model large) zcore true with Some v -> Z3.Boolean.is_true v | _ -> false)
+  then `Sat else
+  let symbols = Symbol.Set.elements vars in
+  let terms = List.map (mk_const srk) symbols in
+  let pool = [0;1;2;3;4;8] in
+  (* Search a small integer box exactly. Leaves are evaluated using SRK's
+     rational arithmetic. A failed search says nothing about the full goal. *)
+  let rec table env = function
+    | [] -> if Interpretation.evaluate_formula env core then mk_true srk else mk_false srk
+    | (v,t)::tail ->
+      List.filter_map (fun k ->
+        let venv = Interpretation.add_real v (QQ.of_int k) env in
+        let suffix = table venv tail in
+        match Formula.destruct srk suffix with
+        | `Fls -> None
+        | `Tru -> Some (mk_eq srk t (mk_int srk k))
+        | _ -> Some (mk_and srk [mk_eq srk t (mk_int srk k);suffix])) pool
+      |> mk_or srk in
+  let small_sat = n <= 5 &&
+    let finite = table (Interpretation.empty srk) (List.combine symbols terms) in
+    match Formula.destruct srk finite with
+    | `Fls -> false
+    | _ -> Z3.Solver.check large [SrkZ3.z3_of_formula srk ctx finite] = sat in
+  if small_sat then `Sat else
+  let signs = List.concat_map (fun x -> List.concat_map (fun k ->
+      let c = mk_int srk k in [mk_leq srk c x;mk_leq srk x c]) [0;1]) terms
+    @ List.concat_map (fun x -> List.filter_map (fun y ->
+        if ArithTerm.equal x y then None else Some (mk_leq srk x y)) terms) terms in
+  (* Keep a candidate bound only after the remaining conjuncts entail it. *)
+  let rec learn fuel candidates = if fuel = 0 || candidates = [] then [] else
+    let q = Z3.Boolean.mk_not ctx (Z3.Boolean.mk_and ctx (List.map snd candidates)) in
+    match Z3.Solver.check large [q] with
+    | Z3.Solver.UNSATISFIABLE -> List.map fst candidates
+    | Z3.Solver.UNKNOWN -> []
+    | Z3.Solver.SATISFIABLE ->
+      let m = model large in
+      let good = List.filter (fun (_,t) -> match Z3.Model.eval m t true with
+          | Some v -> Z3.Boolean.is_true v | None -> false) candidates in
+      if List.length good = List.length candidates then [] else learn (fuel-1) good in
+  let bounds = learn 20 (List.map (fun p -> p,SrkZ3.z3_of_formula srk ctx p) signs) in
+  if bounds = [] then `Unknown else begin
+    let relaxed = substitute_map srk reals (mk_and srk bounds) in
+    Z3.Solver.add real_solver [SrkZ3.z3_of_formula srk ctx relaxed];
+    if Z3.Solver.check real_solver [] = Z3.Solver.UNSATISFIABLE then `Unsat else `Unknown
+  end
+
+let nonlinear_check phi =
+  let open Syntax in
+  let seen = Expr.HT.create 127 and nonlinear = ref false in
+  let rec supported e =
+    if Expr.HT.mem seen e then true else begin
+      Expr.HT.add seen e ();
+      let label, args = Expr.destruct_sexpr srk e in
+      let is_constant e = match Expr.destruct_sexpr srk e with Real _, [] -> true | _ -> false in
+      let allow = match label,args with
+        | (True | False | And | Or | Not | Eq | Leq | Lt | Real _ | Add | Neg | Ite | Floor | IsInt),_ -> true
+        | Mul,_ -> if List.length (List.filter (fun e -> not (is_constant e)) args) >= 2
+                    then nonlinear := true; true
+        | Mod,[a;b] ->
+          expr_typ srk a = `TyInt &&
+          (match Expr.destruct_sexpr srk b with
+           | Real q,[] -> Option.is_some (QQ.to_zz q) && QQ.lt QQ.zero q | _ -> false)
+        | App k,[] -> (match typ_symbol srk k with `TyInt | `TyReal | `TyBool -> true | _ -> false)
+        | _ -> false in
+      allow && List.for_all supported args
+    end in
+  if not (supported (phi :> (_,typ_fo) expr) && !nonlinear) then `Unknown else
+    try
+      let ctx = Lazy.force simplex_context in
+      match sliced_check ctx phi with
+      | (`Sat | `Unsat) as answer -> answer
+      | `Unknown ->
+      let solver = Z3.Solver.mk_solver ctx None in
+      let params = Z3.Params.mk_params ctx in
+      Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") 1800;
+      Z3.Solver.set_parameters solver params;
+      Z3.Solver.add solver [SrkZ3.z3_of_formula srk ctx phi];
+      match Z3.Solver.check solver [] with
+      | Z3.Solver.SATISFIABLE -> `Sat
+      | Z3.Solver.UNSATISFIABLE -> `Unsat
+      | Z3.Solver.UNKNOWN -> `Unknown
+    with Z3.Error _ -> `Unknown
+
 let analyze file =
   populate_offset_table file;
   Abstract.ClosedConvexHull.dump_hull_prefix := file.filename;
@@ -921,9 +1160,9 @@ let analyze file =
       let entry = (RG.block_entry rg main).did in
       let (ts, assertions) = make_transition_system rg in
       (*TSDisplay.display ts;*)
-      let query = mk_query ts entry in
+      let path_to = assertion_paths ts entry in
       assertions |> SrkUtil.Int.Map.iter (fun v (phi, loc, msg) ->
-          let path = TS.path_weight query v in
+          let path = path_to v in
           let sigma sym =
             match V.of_symbol sym with
             | Some v when K.mem_transform v path ->
@@ -945,7 +1184,8 @@ let analyze file =
             loc.Cil.line
             (Syntax.pp_smtlib2 Ctx.context) path_condition;
           dump_goal loc path_condition;
-          if !monotone then
+          if simplex_unsat path_condition then Report.log_safe ()
+          else if !monotone then
             begin
               match Smt.is_sat Ctx.context path_condition with
               | `Sat -> Report.log_error loc msg
@@ -956,7 +1196,10 @@ let analyze file =
             end
           else
             begin
-              match Wedge.is_sat Ctx.context path_condition with
+              let answer = if Sys.getenv_opt "HP_SMT" = Some "1" then nonlinear_check path_condition else `Unknown in
+              if Sys.getenv_opt "HP_TRACE" = Some "1" then Printf.eprintf "FINAL %d %s\n%!" loc.Cil.line
+                (match answer with `Sat -> "SAT" | `Unsat -> "UNSAT" | `Unknown -> "fallback");
+              match (if answer = `Unknown then Wedge.is_sat Ctx.context path_condition else answer) with
               | `Sat -> Report.log_error loc msg
               | `Unsat -> Report.log_safe ()
               | `Unknown ->
@@ -1341,17 +1584,20 @@ let _ =
                                ; PolyhedronGuard.exp
                                ; LossyTranslation.exp ]
          else
-           K.domain := product [ Vas.exp
+           K.domain := with_linear_loop_body (product [ Vas.exp
                                ; (if investigation_mode "DIAG_GUARD" = "wedge" then wedge_lift WedgeGuard.wedge_exp else PolyhedronGuard.exp)
-                               ; LossyTranslation.exp ]),
+                               ; LossyTranslation.exp ])),
      " Use VAS abstraction");
+  CmdLine.register_config
+    ("-cra-boundary-counts", Arg.Set boundary_counts,
+     " Use rational VAS/VASS counts in summaries consumed by an enclosing loop");
   CmdLine.register_config
     ("-cra-vass",
      Arg.Unit (fun () ->
          let open Iteration in
-         K.domain := product [ Vass.exp
+         K.domain := with_linear_loop_body (product [ Vass.exp
                              ; (if investigation_mode "DIAG_GUARD" = "wedge" then wedge_lift WedgeGuard.wedge_exp else PolyhedronGuard.exp)
-                             ; LossyTranslation.exp ]),
+                             ; LossyTranslation.exp ])),
      " Use VASS abstraction");
   CmdLine.register_config
     ("-dump-goals",

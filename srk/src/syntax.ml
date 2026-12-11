@@ -433,6 +433,7 @@ let mk_idiv srk s t =
 
 (* Avoid capture by incrementing bound variables *)
 let rec decapture srk depth incr sexpr =
+  if incr = 0 then sexpr else
   let Node (label, children, _) = sexpr.obj in
   match label with
   | Exists (_, _) | Forall (_, _) ->
@@ -1612,6 +1613,16 @@ let pos_rewriter srk sexpr =
 let rec rewrite srk ?down:(down=fun x -> x) ?up:(up=fun x -> x) sexpr =
   let (Node (label, children, _)) = (down sexpr).obj in
   up (srk.mk label (List.map (rewrite srk ~down ~up) children))
+
+let rewrite_shared srk ~up expr =
+  let table = Hashtbl.create 127 in
+  let rec visit e = match Hashtbl.find_opt table e.tag with
+    | Some result -> result
+    | None ->
+      let Node(label,children,_) = e.obj in
+      let result = up (srk.mk label (List.map visit children)) in
+      Hashtbl.add table e.tag result; result in
+  visit expr
 
 let mk_compare op =
   match op with

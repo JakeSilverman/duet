@@ -493,15 +493,10 @@ let equational_saturation ?lemma:(lemma=(fun _ -> ())) wedge =
     in
     let p_term = CS.term_of_polynomial wedge.cs p in
     let term = CS.term_of_vec wedge.cs vec in
-    let lemma =
-      if Term.equal p_term term then
-        mk_true srk
-      else
-        mk_if srk
-          (provenance_formula provenance)
-          (mk_eq srk (CS.term_of_vec wedge.cs vec) p_term)
+    let hypotheses =
+      if Term.equal p_term term then mk_true srk else provenance_formula provenance
     in
-    (p_term, lemma)
+    (p_term, hypotheses)
   in
 
   while not !saturated do
@@ -532,16 +527,18 @@ let equational_saturation ?lemma:(lemma=(fun _ -> ())) wedge =
         | `Real _ ->
           add_bound provenance (mk_eq srk term reduced)
         | _ when Expr.HT.mem canonical reduced ->
-          let equality =
-            mk_eq srk term (Expr.HT.find canonical reduced)
-          in
-          let congruence_lemma = mk_if srk provenance equality in
+          let representative, rep_hypotheses = Expr.HT.find canonical reduced in
+          let equality = mk_eq srk term representative in
+          (* Both terms reduce to the same expression under the hypotheses
+             of their respective reductions. The learned lemma leaves this
+             wedge and must retain both sets of hypotheses. *)
+          let congruence_lemma = mk_if srk (mk_and srk [rep_hypotheses; provenance]) equality in
           logf ~level:`trace "Lemma: %a"
             (Formula.pp srk) congruence_lemma;
           lemma congruence_lemma;
           meet_atoms wedge [equality]
         | _ ->
-          Expr.HT.add canonical reduced term
+          Expr.HT.add canonical reduced (term, provenance)
       in
       begin match CS.destruct_coordinate wedge.cs id with
         | `App (_, []) | `Mul (_, _) -> ()

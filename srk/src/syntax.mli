@@ -230,6 +230,8 @@ type ('a, 'b) rewriter = ('a, 'b) expr -> ('a, 'b) expr
 val rewrite : 'a context -> ?down:(('a, 'b) rewriter) -> ?up:(('a, 'b) rewriter) ->
   ('a, 'typ) expr -> ('a, 'typ) expr
 
+val rewrite_shared : 'a context -> up:(('a, 'b) rewriter) -> ('a, 'typ) expr -> ('a, 'typ) expr
+
 (** Convert to negation normal form ({i down} pass). *)
 val nnf_rewriter : 'a context -> ('a, typ_fo) rewriter
 

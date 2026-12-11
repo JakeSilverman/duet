@@ -121,7 +121,7 @@ end
 
 let closure exp solver =
   let srk = Solver.get_context solver in
-  let loop_counter_sym = mk_symbol srk ~name:"K" `TyInt in
+  let loop_counter_sym = mk_symbol srk ~name:"K" (SummaryCounts.witness_type ()) in
   let loop_counter = mk_const srk loop_counter_sym in
   mk_and srk [ exp solver loop_counter
              ; mk_leq srk (mk_zero srk) loop_counter]

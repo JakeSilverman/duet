@@ -414,6 +414,7 @@ let destruct_atom srk phi =
   | `Proposition (`Var i) -> `Literal (`Pos, `Var i)
   | `Not psi ->
     begin match Formula.destruct srk psi with
+      | `Atom (`IsInt t) -> `ArithComparison (`Lt, mk_floor srk t, t)
       | `Proposition (`App (k, [])) -> `Literal (`Neg, `Const k)
       | `Proposition (`Var i) -> `Literal (`Neg, `Var i)
       | _ -> invalid_arg @@ Format.asprintf "destruct_atom: %a is not atomic" (Formula.pp srk) phi

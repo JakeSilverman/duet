@@ -260,7 +260,16 @@ let cil_typ_width t =
 
 (* If the width of a float/integer type cannot be determined, use
    unknown_width *)
-let _ = Cil.initCIL ()
+let () =
+  (match Sys.getenv_opt "DUET_C_MODEL" with
+   | Some "ILP32" ->
+       Cil.envMachine := Some { Machdep.gcc with
+         sizeof_long = 4; alignof_long = 4; sizeof_ptr = 4; alignof_ptr = 4;
+         alignof_longlong = 4; alignof_double = 4;
+         sizeof_longdouble = 12; alignof_longdouble = 4; size_t = "unsigned int" }
+   | Some "LP64" | None -> ()
+   | Some model -> failwith ("Unexpected DUET_C_MODEL " ^ model));
+  Cil.initCIL ()
 let unknown_width = 0
 let char_width = 1
 let bool_width = 1
