@@ -44,3 +44,5 @@ val coprod_find_transformation : M.t list -> M.t list ->
    direction of each variable (increasing, decreasing, or stable) and
    there is one transition per cell. *)
 module Monotone : Iteration.Domain
+
+val mk_bottom : (symbol * symbol) list -> 'a t

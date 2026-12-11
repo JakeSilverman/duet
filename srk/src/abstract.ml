@@ -200,7 +200,7 @@ module Solver = struct
     | `Unsat -> `Unsat
     | `Unknown -> `Unknown
 
-  let abstract solver domain =
+  let abstract_with_limit limit solver domain =
     (* (As of Oct 2 2026) experimentally, pushing/popping the
        currently conjectured concept at each iteration is cheaper than
        doing it once, despite the fact that learned clauses aren't
@@ -216,13 +216,14 @@ module Solver = struct
       | `Unsat -> prop
       | `Unknown -> domain.top
     in
-    let init =
-      A.fold_left
-        (fun a m -> domain.join a (domain.of_model m))
-        domain.bottom
-        (A.last solver.stack).models
-    in
-    fix init
+    let models = (A.last solver.stack).models in
+    let init = ref domain.bottom in
+    for i=0 to min limit (A.length models) - 1 do
+      init := domain.join !init (domain.of_model (A.get models i))
+    done;
+    fix !init
+
+  let abstract solver domain = abstract_with_limit max_int solver domain
 
   (* Does a model satisfy a given formula? *)
   let sat srk m phi = match m with
@@ -733,8 +734,20 @@ module ClosedConvexHull = struct
       | (`LIRR, `LIRR abs) -> abs
       | (_, _) -> assert false
     in
+    let current = ref bottom and calls = ref 0 in
+    let join a b = let h = join a b in current := h; h in
+    let support = lazy (ProjectHull.make_support ~man srk phi terms) in
+    let of_model m =
+      incr calls;
+      let local = of_model m in
+      match m with
+      | `LIRA point when target_dim >= 4 && target_dim <= 14 && !calls >= 4 && !calls <= 150 ->
+        (try match (Lazy.force support) !current point with
+         | None -> local | Some extreme -> DD.join local extreme
+         with Z3.Error _ | ProjectHull.Unsupported | Invalid_argument _ -> local)
+      | _ -> local in
     let domain = { join; top; of_model; bottom; formula_of } in
-    Solver.abstract solver domain
+    Solver.abstract_with_limit 4 solver domain
 
   let abstract
     ?(man=Polka.manager_alloc_loose()) solver ?(bottom=None) terms =
@@ -743,11 +756,24 @@ module ClosedConvexHull = struct
     | `LIRR ->
       abstract_by ~man solver ~bottom (`LIRR (abstract_lirr man srk terms)) terms
     | `LIRA ->
+      let phi = Solver.get_formula solver in
+      let exact =
+        match Sys.getenv_opt "DUET_INTEGER_HULL_HELPER" with
+        | Some helper when BucketHull.applicable srk phi terms ->
+          (try Some (BucketHull.hull ~man srk phi terms helper) with
+           | Z3.Error _ | ProjectHull.Unsupported | BucketHull.Unsupported
+           | Linear.Nonlinear | Invalid_argument _ | Failure _ | End_of_file
+           | Unix.Unix_error _ | Sys_error _ -> None)
+        | _ -> None in
+      match exact with
+      | Some h -> (match bottom with None -> h | Some b -> DD.join b h)
+      | None ->
       let abs = Plt.ConvexHull.cch_lira ~man srk terms in
       let cache = Expr.HT.create 17 in
       let calls = ref 0 in
       let abs ((formula,model) as query) =
         incr calls;
+
         if (Array.length terms < 6 && !calls <= 3) || (Array.length terms < 4 && !calls <= 16) then abs query else
         let atoms = Option.get (Interpretation.select_implicant model formula) in
         let key = mk_and srk atoms in
@@ -756,6 +782,7 @@ module ClosedConvexHull = struct
             Expr.HT.add cache key h; h end in
         match candidate with Some h -> h, (fun i -> Interpretation.evaluate_term model terms.(i))
         | None -> abs query in
-      abstract_by ~man solver ~bottom (`LIRA abs) terms
+      let result = abstract_by ~man solver ~bottom (`LIRA abs) terms in
+      result
 
 end

@@ -224,3 +224,48 @@ let image ~man srk terms atoms model =
     Some (DD.of_constraints_closed ~man n (BatList.enum cs),
       fun i -> Interpretation.evaluate_term model terms.(i))
   with Unsupported | Z3.Error _ | Linear.Nonlinear | Invalid_argument _ | Not_found -> None
+(* Ask for feasible extreme points in directions that the current iterate
+   violates. They are extra generators. The ordinary closure test still
+   decides when to stop. *)
+let make_support ~man srk phi terms =
+  let ctx = Z3.mk_context [] in
+  let base = SrkZ3.z3_of_formula srk ctx phi in
+  let outputs = Array.map (SrkZ3.z3_of_arith_term srk ctx) terms in
+  let dim = Array.length outputs in
+  let tried = ref [] in
+  let coeff q = Z3.Arithmetic.Real.mk_numeral_s ctx (QQ.show q) in
+  fun h model ->
+    if DD.is_bottom h then None else
+    let point = Array.mapi (fun i t -> Interpretation.evaluate_term model t,i) terms
+        |> Array.to_list |> V.of_list |> V.add_term QQ.one Linear.const_dim in
+    let normals = DD.enum_constraints h |> BatEnum.filter_map (fun (kind,v) ->
+        let s = QQ.compare (V.dot point v) QQ.zero in
+        if s < 0 then Some v else if kind = `Zero && s > 0 then Some (V.negate v) else None)
+        |> BatList.of_enum in
+    match List.find_map (fun v ->
+        let normal = snd (V.pivot Linear.const_dim v) in
+        let g = V.gcd_entries normal in
+        if QQ.equal g QQ.zero then None else
+        let normal = V.scalar_mul (QQ.inverse g) normal in
+        if List.exists (V.equal normal) !tried then None else Some normal) normals with
+    | None -> None
+    | Some normal ->
+      tried := normal :: !tried;
+      let objective = V.fold (fun i q acc ->
+          Z3.Arithmetic.mk_mul ctx [coeff q;outputs.(i)]::acc) normal [] |> Z3.Arithmetic.mk_add ctx in
+      let opt = Z3.Optimize.mk_opt ctx in
+      let params = Z3.Params.mk_params ctx in
+      Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") 200;
+      Z3.Optimize.set_parameters opt params;
+      Z3.Optimize.add opt [base]; ignore (Z3.Optimize.minimize opt objective);
+      match Z3.Optimize.check opt with
+      | Z3.Solver.SATISFIABLE ->
+        let m = Option.get (Z3.Optimize.get_model opt) in
+        if not ((match Z3.Model.eval m base true with Some v -> Z3.Boolean.is_true v | None -> false)) then None else
+        let read i t = let v = Option.get (Z3.Model.eval m t true) in
+          if not (Z3.Expr.is_numeral v) then raise Unsupported;
+          QQ.of_string (Z3.Arithmetic.Real.numeral_to_string v),i in
+        let v = Array.mapi read outputs |> Array.to_list |> V.of_list in
+        Some (DD.of_generators ~man dim (BatList.enum [`Vertex,v]))
+      | _ -> None
+

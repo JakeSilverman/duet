@@ -56,6 +56,7 @@ type 'a sccvas =
 *)
 type 'a t = {
   vasses : 'a sccvas array;
+  condensation : bool array array;
   formula : 'a formula;
   sink : 'a formula
 }
@@ -129,6 +130,40 @@ let compute_edges srk tr_symbols c_states phi =
   graph
 
 
+(* Enumerate the destinations of one source in a solver that already
+   contains the common edge relation. One UNSAT check can finish a row. *)
+let row_edges srk pairs states phi =
+  let n = Array.length states in
+  if n < 3 || get_theory srk <> `LIRA then compute_edges srk pairs states phi else
+  let post = Array.map (substitute_map srk (TF.post_map srk pairs)) states in
+  let phi = if n < 16 || size phi < 300 then phi else
+    let keep = Array.fold_left (fun set p -> Symbol.Set.union set (symbols p)) Symbol.Set.empty
+        (Array.append states post) in
+    LocalDefs.simplify srk keep phi in
+  let graph = Array.make_matrix n n false in
+  let solver = Smt.StdSolver.make srk in
+  Smt.StdSolver.add solver [phi];
+  let rec solve_row i remaining = match remaining with
+    | [] -> ()
+    | js ->
+      let union = mk_or srk (List.map (Array.get post) js) in
+      match Smt.StdSolver.get_model ~assumptions:[union] solver with
+      | `Unsat -> ()
+      | `Unknown ->
+        List.iter (fun j -> graph.(i).(j) <- exists_transition srk states.(i) states.(j) pairs phi) js
+      | `Sat m ->
+        let found,rest = List.partition (fun j -> Interpretation.evaluate_formula m post.(j)) js in
+        if found = [] then List.iter (fun j ->
+            graph.(i).(j) <- exists_transition srk states.(i) states.(j) pairs phi) js
+        else begin
+          List.iter (fun j -> graph.(i).(j) <- true) found; solve_row i rest
+        end in
+  Array.iteri (fun i state ->
+      Smt.StdSolver.push solver;
+      Fun.protect ~finally:(fun () -> Smt.StdSolver.pop solver 1)
+        (fun () -> Smt.StdSolver.add solver [state];solve_row i (List.init n Fun.id))) states;
+  graph
+
 (*TODO: make pretty print prettier*)
 let pp solver formatter vasses =
   let srk = IS.get_context solver in
@@ -147,7 +182,7 @@ let pp solver formatter vasses =
       BatList.iter (fun alph -> Format.fprintf formatter "Matrix %a\n" (M.pp) alph) sccvas.s_lst) vasses.vasses
 
 (*Computes vass for a given list of control states and formula*)
-let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
+let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst possible phi =
   (* Restrict phi to configurations that model a control state *)
   (*pre_graph represents adjacency (transformers, sim) graph for control states
    * prior to converting all cells of graph to use same sim matrix*)
@@ -165,6 +200,7 @@ let compute_single_scc_vass ?(exists=fun _ -> true) srk tr_symbols cs_lst phi =
   BatArray.iteri (fun ind1 arr ->
       BatArray.modifyi (fun ind2 _ ->
           let {v; s_lst} =
+            if not (possible ind1 ind2) then Vas.mk_bottom tr_symbols else
             abstract
               (mk_and srk 
                  [(List.nth cs_lst ind1); 
@@ -438,19 +474,29 @@ let abstract solver =
   in
   let phi = IS.get_formula solver in
   let control_states, sink = get_control_states srk tf in
-  let graph = compute_edges srk tr_symbols control_states phi in
+  let graph = row_edges srk tr_symbols control_states phi in
   let exists = TF.exists tf in
   let num_sccs, func_sccs = BGraphComp.scc graph in
+  let condensation = Array.make_matrix num_sccs num_sccs false in
+  Array.iteri (fun i row -> Array.iteri (fun j edge ->
+      let a = func_sccs i and b = func_sccs j in
+      if edge && a <> b then condensation.(a).(b) <- true) row) graph;
   let sccs = Array.make num_sccs  [] in
-  BatArray.iteri (fun ind lab -> sccs.(func_sccs ind)<-(lab :: sccs.(func_sccs ind)))
+  BatArray.iteri (fun ind lab -> sccs.(func_sccs ind)<-((ind,lab) :: sccs.(func_sccs ind)))
     control_states;
   if num_sccs = 0 then
     {vasses= BatArray.init 0 (fun _ -> assert false); 
-     formula=phi; sink=sink}
+     condensation; formula=phi; sink=sink}
   else(
     let vassarrays = BatArray.map 
-        (fun scc -> compute_single_scc_vass ~exists srk tr_symbols scc phi) sccs in
-    let result = {vasses=vassarrays;formula=phi; sink=sink} in
+        (fun scc ->
+          let indices = Array.of_list (List.map fst scc) in
+          let possible i j = Array.length graph < 16 || graph.(indices.(i)).(indices.(j)) in
+          if Sys.getenv_opt "EXP_TRACE" = Some "1" then Printf.eprintf "SCC n=%d count=%d cpu=%.2f\n%!" (Array.length indices)
+              (List.fold_left (fun n (i,_) -> n+List.length (List.filter (fun (j,_) -> graph.(i).(j)) scc)) 0 scc) (Sys.time());
+          compute_single_scc_vass ~exists srk tr_symbols (List.map snd scc) possible phi) sccs in
+    if Sys.getenv_opt "EXP_TRACE" = Some "1" then Printf.eprintf "SCCs finished %.2f\n%!" (Sys.time());
+    let result = {vasses=vassarrays;condensation; formula=phi; sink=sink} in
     logf "%a" (pp solver) result;
     result
   )
@@ -828,8 +874,6 @@ let closure_of_an_scc srk tr_symbols loop_counter vass =
         (fun ind _ ->  map_terms srk 
             (create_n_intvars srk (Array.length cs) [] ("distC"^(string_of_int ind)))) 
         s_lst in
-    let gamma_trans = gamma srk 
-        {v=(TSet.of_list transformers);s_lst} tr_symbols in
     let (phi, (coh_class_pairs, kvars_equiv_classes, ksums)) =
       exp_base_helper srk tr_symbols loop_counter s_lst transformers in
     let entry, exit  = get_incoming_outgoing_edges transformersmap (Array.length cs) in
@@ -845,7 +889,10 @@ let closure_of_an_scc srk tr_symbols loop_counter vass =
     let constr10 = dist_inf_constr srk distvarsmaster local_s_t entry exit master in
     let constr11 =
       if Sys.getenv_opt "DUET_USED_EDGE_POST" = Some "off" then mk_true srk
-      else transformers_post_conds_constrs srk cs
+      else
+    let gamma_trans = gamma srk 
+        {v=(TSet.of_list transformers);s_lst} tr_symbols in
+      transformers_post_conds_constrs srk cs
         transformersmap gamma_trans (term_list srk s_lst tr_symbols) master tr_symbols
     in
     let constr12 = coh_classes_last_reset_constr srk coh_class_pairs 
@@ -899,7 +946,7 @@ let no_dups_ordering srk ordering_vars =
 let seq_scc_constrs srk ordering_vars sources loop_counters sink_ordering 
     scc_closures symmappings tr_symbols phi skolemmappings =
   let n = Array.length ordering_vars in
-  let share = n >= 3 in
+  let share = n >= 3 && Sys.getenv_opt "HP_DAG_TEST" <> Some "reference" in
   let subst pairs = substitute_map srk (TF.post_map srk pairs) in
   let out = if share then Array.init n (fun _ ->
       List.map (fun (_,post) -> mk_symbol srk ~name:"link_post" (typ_symbol srk post)) tr_symbols)
@@ -962,6 +1009,47 @@ let first_scc_constrs srk ordering_vars sources sccs_closures symmappings tr_sym
             :: (BatList.map2 (fun (x, _) (sccx, _) -> 
                 mk_eq srk (mk_const srk x) (mk_const srk sccx))
                 tr_symbols symmappings.(ind1))))) ordering_vars))
+
+(* A selected path through the SCC condensation replaces the permutation of
+   all components. The exact link and the local closure are both retained. *)
+let dag_summary srk dag tr_symbols symmappings closures counters skolems body length =
+  let sink = Array.length dag in
+  let flag name = mk_const srk (mk_symbol srk ~name `TyBool) in
+  let bit p = mk_ite srk p (mk_one srk) (mk_zero srk) in
+  let count ps = mk_add srk (List.map bit ps) in
+  let start = Array.init (sink+1) (fun _ -> flag "start_scc") in
+  let incoming = Array.map (fun p -> [p]) start in
+  let arcs = Array.init sink (fun i -> List.filter_map (fun j ->
+      if j = sink || dag.(i).(j) then begin
+        let edge = flag "scc_edge" in
+        incoming.(j) <- edge::incoming.(j); Some (edge,j)
+      end else None) (List.init (sink+1) Fun.id)) in
+  let clauses = ref [mk_eq srk (count (Array.to_list start)) (mk_one srk);
+                     mk_eq srk (count incoming.(sink)) (mk_one srk);
+                     closures.(sink)] in
+  let require p = clauses := p :: !clauses in
+  let subst pairs = substitute_map srk (TF.post_map srk pairs) in
+  Array.iteri (fun i s ->
+      require (mk_if srk s (mk_and srk (List.map2 (fun (x,_) (y,_) ->
+          mk_eq srk (mk_const srk x) (mk_const srk y)) tr_symbols symmappings.(i))))) start;
+  Array.iteri (fun i edges ->
+      let entries = count incoming.(i) and used = mk_or srk incoming.(i) in
+      require (mk_leq srk entries (mk_one srk));
+      require (mk_eq srk entries (count (List.map fst edges)));
+      require (mk_if srk used closures.(i));
+      require (mk_if srk (mk_not srk used) (mk_eq srk counters.(i) (mk_zero srk)));
+      let target = List.map (fun (_,post) -> mk_symbol srk ~name:"link_post" (typ_symbol srk post)) tr_symbols in
+      let exact = subst skolems.(i)
+          (subst (List.map2 (fun (_,post) t -> post,t) tr_symbols target)
+             (subst (merge_mappings tr_symbols symmappings.(i) false false) body)) in
+      require (mk_if srk used exact);
+      List.iter (fun (edge,j) -> require (mk_if srk edge
+          (mk_and srk (List.map2 (fun a (b,_) -> mk_eq srk (mk_const srk a) (mk_const srk b))
+                     target symmappings.(j))))) edges) arcs;
+  let selected = Array.to_list arcs |> List.concat_map (List.map fst) in
+  require (mk_eq srk (mk_add srk (count selected :: Array.to_list counters)) length);
+  require (mk_all_nonnegative srk (Array.to_list counters));
+  mk_and srk !clauses
 
 let exp_t solver sccsform loop_counter =
   let srk = IS.get_context solver in
@@ -1059,7 +1147,11 @@ let exp_t solver sccsform loop_counter =
     let constr6 = mk_eq srk 
         (mk_add srk (sink_ordering :: (BatArray.to_list subloop_counters))) loop_counter in
     mk_and srk [constr1; constr2; constr3; constr4; constr5; constr6] in
-    let positive = if Array.length scc_ordering = 2 then
+    let positive = if Sys.getenv_opt "DIAG_LINK" = Some "stable" && Sys.getenv_opt "HP_DAG_TEST" <> Some "reference" &&
+        Array.length scc_ordering >= 3 then
+        dag_summary srk sccsform.condensation tr_symbols symmappings sccclosures
+          subloop_counters skolem_mappings_transitions sccsform.formula loop_counter
+      else if Array.length scc_ordering = 2 then
         mk_or srk [ranked [|mk_zero srk; mk_one srk|]; ranked [|mk_one srk; mk_zero srk|]]
       else ranked scc_ordering in
     let result = mk_or srk 

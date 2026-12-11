@@ -986,6 +986,38 @@ let assertion_paths ts entry =
 let try_simplex_assertions = Sys.getenv_opt "DUET_ASSERT_SIMPLEX" = Some "1"
 let simplex_context = lazy (Z3.mk_context [])
 
+(* A contradiction in any subset of a conjunction refutes the full
+   assertion. Check the small affine conjuncts before translating the
+   entire control-flow formula. SAT or unknown goes to the usual solver. *)
+let small_conjuncts_unsat phi =
+  let open Syntax in
+  if not try_simplex_assertions || get_theory srk <> `LIRA || size phi < 8192
+  then false else
+  let rec affine e =
+    let label,args=Expr.destruct_sexpr srk e in
+    match label,args with
+    | (True | False | Real _),[] -> true
+    | App k,[] -> is_arith_typ (typ_symbol srk k) || typ_symbol srk k = `TyBool
+    | (Add | Neg | Eq | Leq | Lt | Ite | And | Or | Not), _ -> List.for_all affine args
+    | Mul,_ ->
+      let nonconst t = match Expr.destruct_sexpr srk t with Real _,[] -> false | _ -> true in
+      List.length (List.filter nonconst args) <= 1 && List.for_all affine args
+    | _ -> false in
+  let rec collect acc f =
+    match Formula.destruct srk f with
+    | `And fs -> List.fold_left collect acc fs
+    | _ -> if size f <= 32 && affine (f :> (_,typ_fo) expr) then f::acc else acc in
+  let local=collect [] phi in
+  if List.length local < 2 then false else
+  try
+    let ctx=Lazy.force simplex_context in
+    let s=Z3.Solver.mk_solver ctx None and params=Z3.Params.mk_params ctx in
+    Z3.Params.add_int params (Z3.Symbol.mk_string ctx "timeout") 100;
+    Z3.Solver.set_parameters s params;
+    Z3.Solver.add s [SrkZ3.z3_of_formula srk ctx (mk_and srk local)];
+    Z3.Solver.check s [] = Z3.Solver.UNSATISFIABLE
+  with Z3.Error _ -> false
+
 let simplex_unsat phi =
   let open Syntax in
   let eligible () =
@@ -1057,10 +1089,14 @@ let sliced_check ctx phi =
     Z3.Solver.set_parameters solver params in
   let reals = Symbol.Set.fold (fun x m -> Symbol.Map.add x (mk_const srk (mk_symbol srk `TyReal)) m)
         vars Symbol.Map.empty in
-  let real_solver = Z3.Solver.mk_solver_s ctx "QF_NRA" in
-  set_cap real_solver 850;
-  Z3.Solver.add real_solver [SrkZ3.z3_of_formula srk ctx (substitute_map srk reals core)];
-  if Z3.Solver.check real_solver [] = Z3.Solver.UNSATISFIABLE then `Unsat else
+  let refute_real conjuncts =
+    let tac = Z3.Tactic.mk_tactic ctx "qfnra-nlsat" in
+    let solver = Z3.Solver.mk_solver_t ctx tac in
+    set_cap solver 1300;
+    let relaxed = substitute_map srk reals (mk_and srk (core :: conjuncts)) in
+    Z3.Solver.add solver [SrkZ3.z3_of_formula srk ctx relaxed];
+    Z3.Solver.check solver [] = Z3.Solver.UNSATISFIABLE in
+  if refute_real [] then `Unsat else
   let large = Z3.Solver.mk_solver ctx None in
   set_cap large 1100;
   let zrest = SrkZ3.z3_of_formula srk ctx rest and zcore = SrkZ3.z3_of_formula srk ctx core in
@@ -1107,12 +1143,20 @@ let sliced_check ctx phi =
       let good = List.filter (fun (_,t) -> match Z3.Model.eval m t true with
           | Some v -> Z3.Boolean.is_true v | None -> false) candidates in
       if List.length good = List.length candidates then [] else learn (fuel-1) good in
-  let bounds = learn 20 (List.map (fun p -> p,SrkZ3.z3_of_formula srk ctx p) signs) in
-  if bounds = [] then `Unknown else begin
-    let relaxed = substitute_map srk reals (mk_and srk bounds) in
-    Z3.Solver.add real_solver [SrkZ3.z3_of_formula srk ctx relaxed];
-    if Z3.Solver.check real_solver [] = Z3.Solver.UNSATISFIABLE then `Unsat else `Unknown
-  end
+  let prove xs = learn 20 (List.map (fun p -> p,SrkZ3.z3_of_formula srk ctx p) xs) in
+  let nonnegative = List.map (mk_leq srk (mk_zero srk)) terms in
+  let simple = prove nonnegative in
+  let unsat = simple <> [] && refute_real simple in
+  if unsat then `Unsat else
+    let bounds = prove signs in
+    if bounds <> [] && refute_real bounds then `Unsat else
+    let rec individual proven = function
+      | [] -> proven <> [] && refute_real proven
+      | x::xs ->
+        if prove [x] <> [] then
+          let bounds = x::proven in refute_real bounds || individual bounds xs
+        else individual proven xs in
+    if individual [] nonnegative then `Unsat else `Unknown
 
 let nonlinear_check phi =
   let open Syntax in
@@ -1184,7 +1228,7 @@ let analyze file =
             loc.Cil.line
             (Syntax.pp_smtlib2 Ctx.context) path_condition;
           dump_goal loc path_condition;
-          if simplex_unsat path_condition then Report.log_safe ()
+          if small_conjuncts_unsat path_condition || simplex_unsat path_condition then Report.log_safe ()
           else if !monotone then
             begin
               match Smt.is_sat Ctx.context path_condition with
